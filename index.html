@@ -184,6 +184,7 @@ textarea.inp { min-height: 9rem; resize: vertical; line-height: 1.5; font-size: 
 .dec span { font-size: var(--text-sm); color: var(--color-muted); }
 .dec:hover { background: var(--color-paper-3); }
 .dec:active { transform: translateY(1px); }
+.dec--wide { grid-column: 1 / -1; }
 .aux { display: flex; flex-wrap: wrap; gap: var(--space-2xs); margin-top: var(--space-sm); }
 .aux .btn { flex: 1 1 0; min-width: 6.5em; padding-inline: var(--space-xs); }
 
@@ -382,7 +383,7 @@ textarea.inp { min-height: 9rem; resize: vertical; line-height: 1.5; font-size: 
 
 /* ───────── 기본 ───────── */
 const KEY = 'cardjeongri.v1';
-const INBOX = 'inbox', JUNK = 'junk', DELEG = 'deleg';
+const INBOX = 'inbox';
 const DAY = 86400000;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
@@ -408,64 +409,109 @@ const ICON_DOWN = '<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="
 /* ───────── 데이터 ───────── */
 function defaultState() {
   return {
-    v: 1,
+    v: VER,
     cats: [
       { id: uid(), name: '집' }, { id: uid(), name: '직장' }, { id: uid(), name: '전화' },
-      { id: uid(), name: '쇼핑·심부름' }, { id: uid(), name: '사람·약속' },
-      { id: JUNK, name: '잡동사니 서랍', special: true },
-      { id: DELEG, name: '맡긴 일', special: true }
+      { id: uid(), name: '쇼핑·심부름' }, { id: uid(), name: '사람·약속' }
     ],
     cards: [], lastReview: null, lastExport: null
   };
+}
+
+/* ── 데이터 옮기기(순수 함수, DOM 안 씀) 시작 ── */
+// v2(12/02): 앱이 박아 둔 특수 칸을 없앴다. 모든 칸은 사장님 것, 받은함만 고정 자리.
+const VER = 2;
+const OLD_SPECIAL = ['junk', 'deleg']; // v1의 특수 칸 id. 불러올 때 카드는 받은함으로, 칸은 지운다.
+const verOf = (o) => (o && Number.isFinite(o.v) ? o.v : 1);
+
+// 옛 데이터를 지금 판으로 옮길 일이 있는가
+function needsMigration(o) {
+  if (!o || typeof o !== 'object') return false;
+  if (verOf(o) < VER) return true;
+  if (Array.isArray(o.cats) && o.cats.some((c) => c && OLD_SPECIAL.includes(c.id))) return true;
+  return Array.isArray(o.cards) && o.cards.some((c) => c && (OLD_SPECIAL.includes(c.cat) || (typeof c.who === 'string' && c.who.trim())));
+}
+
+// 옮기기 전 원본을 한 번 복사해 둔다. 같은 판(v)의 백업이 이미 있으면 다시 하지 않는다.
+function backupOnce(store, key, raw, fromV, now) {
+  const pre = key + '.backup.';
+  for (let i = 0; i < store.length; i++) {
+    const k = store.key(i);
+    if (!k || k.indexOf(pre) !== 0) continue;
+    try { if (verOf(JSON.parse(store.getItem(k))) === fromV) return false; } catch (e) { /* 깨진 백업은 건너뜀 */ }
+  }
+  store.setItem(pre + now, raw);
+  return true;
 }
 
 function normalize(o) {
   if (!o || typeof o !== 'object' || !Array.isArray(o.cats) || !Array.isArray(o.cards)) return null;
   const cats = [], seen = new Set();
   o.cats.forEach((c) => {
-    if (!c || typeof c.id !== 'string' || !c.id || seen.has(c.id) || c.id === INBOX) return;
+    if (!c || typeof c.id !== 'string' || !c.id || seen.has(c.id) || c.id === INBOX || OLD_SPECIAL.includes(c.id)) return;
     seen.add(c.id);
-    const sp = c.id === JUNK || c.id === DELEG;
-    const name = String(c.name || '').trim().slice(0, 30) || (c.id === JUNK ? '잡동사니 서랍' : c.id === DELEG ? '맡긴 일' : '이름 없는 칸');
-    cats.push(sp ? { id: c.id, name, special: true } : { id: c.id, name });
+    cats.push({ id: c.id, name: String(c.name || '').trim().slice(0, 30) || '이름 없는 칸' });
   });
-  if (!seen.has(JUNK)) cats.push({ id: JUNK, name: '잡동사니 서랍', special: true });
-  if (!seen.has(DELEG)) cats.push({ id: DELEG, name: '맡긴 일', special: true });
-  const catIds = new Set(cats.map((c) => c.id));
-  const cards = [], cardIds = new Set();
+  const cards = [], cardIds = new Set(), moved = [];
   o.cards.forEach((c, i) => {
     if (!c || typeof c.text !== 'string' || !c.text.trim()) return;
     const id = typeof c.id === 'string' && c.id && !cardIds.has(c.id) ? c.id : uid();
     cardIds.add(id);
     const done = !!c.done;
-    cards.push({
+    const stay = c.cat === INBOX || seen.has(c.cat);
+    // 옛 '누구에게' 값은 다음 행동 끝에 남긴다(두 번 붙지 않게)
+    let next = typeof c.next === 'string' ? c.next : '';
+    const who = typeof c.who === 'string' ? c.who.trim() : '';
+    if (who) {
+      const tag = '(맡김: ' + who + ')';
+      if (next.indexOf(tag) < 0) next = next ? next + ' ' + tag : tag;
+    }
+    const n = {
       id, text: c.text,
-      cat: c.cat === INBOX || catIds.has(c.cat) ? c.cat : JUNK,
+      cat: stay ? c.cat : INBOX, // 옛 특수 칸·없는 칸의 카드(끝난 것 포함)는 받은함
       ord: Number.isFinite(c.ord) ? c.ord : i,
-      next: typeof c.next === 'string' ? c.next : '',
+      next,
       due: isYmd(c.due) ? c.due : '',
-      who: typeof c.who === 'string' ? c.who : '',
-      fromCat: typeof c.fromCat === 'string' ? c.fromCat : '',
       created: Number(c.created) || Date.now(),
       done,
       doneAt: done ? (Number(c.doneAt) || Date.now()) : null,
       doneHow: done ? (['now', 'back', 'trash'].includes(c.doneHow) ? c.doneHow : 'now') : null
-    });
+    };
+    cards.push(n);
+    if (!stay && !done) moved.push({ n, r: OLD_SPECIAL.indexOf(c.cat), i });
   });
+  // 받은함으로 온 카드는 원래 받은함 카드 뒤에 차례로
+  if (moved.length) {
+    let base = 0;
+    cards.forEach((c) => { if (!c.done && c.cat === INBOX && !moved.some((m) => m.n === c)) base = Math.max(base, c.ord + 1); });
+    moved.sort((a, b) => (a.r - b.r) || (a.n.ord - b.n.ord) || (a.i - b.i));
+    moved.forEach((m, j) => { m.n.ord = base + j; });
+  }
   return {
-    v: 1, cats, cards,
+    v: VER, cats, cards,
     lastReview: isYmd(o.lastReview) ? o.lastReview : null,
     lastExport: Number(o.lastExport) || null
   };
 }
+/* ── 데이터 옮기기 끝 ── */
 
-let loadProblem = '';
+let loadProblem = '', migrated = false;
 function load() {
   let raw = null;
   try { raw = localStorage.getItem(KEY); }
   catch (e) { loadProblem = '이 브라우저에 저장할 수 없어요. 앱을 닫으면 카드가 사라질 수 있습니다.'; return defaultState(); }
   if (!raw) return null;
-  try { const n = normalize(JSON.parse(raw)); if (n) return n; } catch (e) { /* 아래로 */ }
+  try {
+    const o = JSON.parse(raw);
+    const n = normalize(o);
+    if (n) {
+      if (needsMigration(o)) {
+        try { backupOnce(localStorage, KEY, raw, verOf(o), Date.now()); } catch (e) { /* 백업 못 해도 옮기기는 카드를 잃지 않음 */ }
+        migrated = true;
+      }
+      return n;
+    }
+  } catch (e) { /* 아래로 */ }
   try { localStorage.setItem(KEY + '.broken.' + Date.now(), raw); } catch (e) { /* 무시 */ }
   loadProblem = '저장된 카드를 읽지 못해 새로 시작했어요. 옛 기록은 브라우저 안에 따로 남겨 두었습니다.';
   return defaultState();
@@ -498,7 +544,7 @@ function renumber(list) { list.forEach((c, i) => { c.ord = i; }); }
 function restoreSnap(snap) {
   const i = S.cards.findIndex((c) => c.id === snap.id);
   if (i >= 0) S.cards[i] = snap; else S.cards.push(snap);
-  if (snap.cat !== INBOX && !catById(snap.cat)) snap.cat = JUNK;
+  if (snap.cat !== INBOX && !catById(snap.cat)) snap.cat = INBOX;
   save();
 }
 
@@ -606,7 +652,6 @@ function dueText(c) {
 }
 function metaLines(c) {
   const parts = [];
-  if (c.cat === DELEG && c.who) parts.push('맡긴 사람: ' + esc(c.who));
   if (c.next) parts.push('다음 행동: ' + esc(c.next));
   if (c.due) parts.push(dayDiff(today(), c.due) < 0 ? '<span class="over">' + dueText(c) + '</span>' : dueText(c));
   return parts;
@@ -622,13 +667,13 @@ function idxCard(c, headLeft, headRight) {
     '<div class="idx__text">' + esc(c.text) + '</div>' + metaHTML(c, 'idx__meta', 'div') + '</div>';
 }
 
-function decButtons(prefix, isD) {
-  const b = (act, big, small) => '<button type="button" class="dec" data-act="' + prefix + '-' + act + '"><b>' + big + '</b><span>' + small + '</span></button>';
+// 판단 3개: 위 줄 지금 함·버림, 아래 줄 미룸 전체 폭(가장 자주 누르니 엄지가 가장 쉽게 닿는 맨 아래)
+function decButtons(prefix) {
+  const b = (act, big, small, cls) => '<button type="button" class="dec' + (cls ? ' ' + cls : '') + '" data-act="' + prefix + '-' + act + '"><b>' + big + '</b><span>' + small + '</span></button>';
   return '<div class="decide">' +
-    b('now', isD ? '돌아옴' : '지금 함', isD ? '끝난 카드로' : '2분 안에 끝남') +
-    b('deleg', isD ? '누구 고치기' : '맡김', isD ? '맡긴 사람' : '남이 할 일') +
-    b('defer', '미룸', prefix === 'r' ? '그대로 두고 다음' : '칸에 둠') +
+    b('now', '지금 함', '2분 안에 끝남') +
     b('trash', '버림', '필요 없음') +
+    b('defer', '미룸', prefix === 'r' ? '그대로 두고 다음' : '칸에 둠', 'dec--wide') +
     '</div>';
 }
 
@@ -640,13 +685,14 @@ function emptyHTML(head, text, btnLabel, act, extra) {
 function sortHTML() {
   const list = cardsIn(INBOX);
   if (!list.length) return emptyHTML('다 나눴어요', '받은함이 비었어요. 떠오르는 게 있으면 적기에서 한 장씩 넣으세요.', '적기로 가기', 'tab', ' data-tab="write"');
+  const noCats = !S.cats.length;
   const c = list[0];
   let h = '<div class="sortwrap"><div class="sortL">';
   h += idxCard(c, '받은함', list.length + '장 남음');
   h += '<div class="aux"><button type="button" class="btn btn--text" data-act="sort-edit">글 고치기</button><button type="button" class="btn btn--text" data-act="sort-trash">버림</button></div>';
+  if (noCats) return h + '</div><div class="sortR">' + emptyHTML('칸이 없어요', '카드를 보낼 칸을 먼저 만들어 주세요.', '칸 만들기', 'editcats') + '</div></div>';
   h += '</div><div class="sortR"><div class="secrow"><h2>어느 칸에 둘까요?</h2></div><div class="catgrid">';
   S.cats.forEach((k) => {
-    if (k.id === DELEG) return;
     h += '<button type="button" class="btn catbtn" data-act="sort-to" data-cat="' + esc(k.id) + '">' + esc(k.name) + '</button>';
   });
   return h + '</div></div></div>';
@@ -670,14 +716,14 @@ function catSub(k, list) {
   const t0 = today();
   const over = list.filter((c) => c.due && dayDiff(t0, c.due) < 0).length;
   const s = [];
-  if (k.id === JUNK) s.push('<span class="tile__sub">어디 둘지 모를 때</span>');
-  else if (k.id === DELEG) s.push('<span class="tile__sub">돌아오면 끝냄</span>');
   if (over) s.push('<span class="tile__sub over">마감 지남 ' + over + '장</span>');
   return s.join('');
 }
 
 // 접은 화면: 타일 격자
+const noCatsHTML = () => emptyHTML('칸이 없어요', '칸을 만들면 나누기에서 받은함 카드를 그 칸으로 보낼 수 있어요.', '칸 만들기', 'editcats');
 function catsHTML() {
+  if (!S.cats.length) return catsTopHTML() + noCatsHTML();
   let h = catsTopHTML() + '<div class="tiles">';
   S.cats.forEach((k) => {
     const list = cardsIn(k.id);
@@ -691,40 +737,36 @@ function catsHTML() {
 // 펼친 화면: 왼쪽 칸 목록 + 오른쪽 고른 칸의 카드
 function autoCat() {
   const k = S.cats.find((x) => cardsIn(x.id).length > 0) || S.cats[0];
-  return k ? k.id : JUNK;
+  return k ? k.id : '';
 }
 function catsSplitHTML(sel) {
   if (!catById(sel)) sel = autoCat();
   let h = '<div class="split"><div class="pane" data-scroll-key="L">' + catsTopHTML() + '<div class="crows">';
   S.cats.forEach((k) => {
     const list = cardsIn(k.id);
-    const sub = k.id === JUNK ? '어디 둘지 모를 때' : k.id === DELEG ? '돌아오면 끝냄' : '';
     h += '<button type="button" class="crow" data-act="opencat" data-cat="' + esc(k.id) + '" aria-current="' + (k.id === sel) + '">' +
-      '<span class="crow__name">' + esc(k.name) + (sub ? '<small>' + sub + '</small>' : '') + '</span>' +
+      '<span class="crow__name">' + esc(k.name) + '</span>' +
       '<span class="crow__count num">' + list.length + '</span></button>';
   });
   h += '</div></div>';
-  h += '<div class="pane" data-scroll-key="R:' + esc(sel) + '">' + catHTML(sel, true) + '</div></div>';
+  h += '<div class="pane" data-scroll-key="R:' + esc(sel) + '">' + (sel ? catHTML(sel, true) : noCatsHTML()) + '</div></div>';
   return h;
 }
 
 function catHTML(id, inSplit) {
   const k = catById(id);
-  if (!k) return emptyHTML('없는 칸이에요', '이 칸은 지워졌어요. 카드는 잡동사니 서랍에 있습니다.', '범주로 가기', 'back');
+  if (!k) return emptyHTML('없는 칸이에요', '이 칸은 지워졌어요. 안에 있던 카드는 받은함으로 갔어요.', '범주로 가기', 'back');
   const list = cardsIn(id);
   let h = '<div class="cathead">' + (inSplit ? '<h2>' + esc(k.name) + '</h2>' : '') +
     '<div class="cathead__acts"><button type="button" class="btn btn--text" data-act="cat-rename" data-cat="' + esc(k.id) + '">이름 바꾸기</button>' +
-    (k.special ? '' : '<button type="button" class="btn btn--text" data-act="cat-del" data-cat="' + esc(k.id) + '" data-here="1">이 칸 지우기</button>') + '</div></div>';
+    '<button type="button" class="btn btn--text" data-act="cat-del" data-cat="' + esc(k.id) + '" data-here="1">이 칸 지우기</button></div></div>';
   if (!list.length) {
     const inbox = cardsIn(INBOX).length;
-    const text = k.id === DELEG ? '「맡김」으로 판단한 카드가 누구에게 맡겼는지와 함께 여기 모여요.'
-      : k.id === JUNK ? '어디 둘지 모르는 카드를 나누기에서 이 서랍으로 보내면 여기 쌓여요.'
-      : '나누기에서 카드를 이 칸으로 보내면 여기 쌓여요.';
+    const text = '나누기에서 카드를 이 칸으로 보내면 여기 쌓여요.';
     return h + (inbox ? emptyHTML('이 칸은 비었어요', text, '나누기로 가기', 'tab', ' data-tab="sort"')
       : emptyHTML('이 칸은 비었어요', text, '적기로 가기', 'tab', ' data-tab="write"'));
   }
-  const hint = id === DELEG ? '돌아오면 카드를 눌러 「돌아옴」을 고르세요.' : '카드를 누르면 판단합니다.';
-  h += '<p class="hint">' + list.length + '장. ' + hint + '</p><ol class="cardlist">';
+  h += '<p class="hint">' + list.length + '장. 카드를 누르면 판단합니다.</p><ol class="cardlist">';
   list.forEach((c, i) => {
     h += '<li><button type="button" class="citem" data-act="opencard" data-id="' + esc(c.id) + '">' +
       '<span class="citem__num num">' + (i + 1) + '</span><span class="citem__body"><span class="citem__text">' + esc(c.text) + '</span>' +
@@ -764,21 +806,21 @@ function reviewHTML() {
   const frac = r.ids.length ? r.i / r.ids.length : 0;
   let h = '<div class="progress" role="progressbar" aria-label="점검 진행" aria-valuemin="0" aria-valuemax="' + r.ids.length + '" aria-valuenow="' + r.i + '"><i style="transform:scaleX(' + frac.toFixed(3) + ')"></i></div>';
   h += '<div class="rvwrap"><div class="rvL">' + idxCard(c, catName(c.cat), r.ids.length + '장 중 ' + (r.i + 1) + '번째') + '</div>';
-  h += '<div class="rvR">' + decButtons('r', c.cat === DELEG);
+  h += '<div class="rvR">' + decButtons('r');
   h += '<div class="aux"><button type="button" class="btn btn--text" data-act="r-edit">글 고치기</button><button type="button" class="btn btn--text" data-act="r-note">다음 행동, 마감</button><button type="button" class="btn btn--text" data-act="r-move">다른 칸으로</button></div>';
   h += '<button type="button" class="btn btn--well mt" data-act="r-end">점검 그만두기</button>';
   return h + '</div></div>';
 }
 
 function editHTML() {
-  let h = '<p class="hint">칸마다 순서, 이름, 지우기를 바로 고칩니다. 지운 칸의 카드는 잡동사니 서랍으로 갑니다.</p><ul class="editlist">';
+  let h = '<p class="hint">칸마다 순서, 이름, 지우기를 바로 고칩니다. 지운 칸의 카드는 받은함으로 갑니다.' + (S.cats.length ? '' : ' 아직 칸이 없어요. 아래에서 만드세요.') + '</p><ul class="editlist">';
   S.cats.forEach((k, i) => {
-    h += '<li class="erow"><span class="erow__name">' + esc(k.name) + (k.special ? '<small>기본 칸이라 지울 수 없어요</small>' : '') + '</span>' +
+    h += '<li class="erow"><span class="erow__name">' + esc(k.name) + '</span>' +
       '<span class="erow__ctl">' +
       '<button type="button" class="iconbtn" data-act="cat-up" data-cat="' + esc(k.id) + '" aria-label="' + esc(k.name) + ' 위로"' + (i === 0 ? ' disabled' : '') + '>' + ICON_UP + '</button>' +
       '<button type="button" class="iconbtn" data-act="cat-down" data-cat="' + esc(k.id) + '" aria-label="' + esc(k.name) + ' 아래로"' + (i === S.cats.length - 1 ? ' disabled' : '') + '>' + ICON_DOWN + '</button>' +
       '<button type="button" class="btn btn--well" data-act="cat-rename" data-cat="' + esc(k.id) + '">이름</button>' +
-      (k.special ? '' : '<button type="button" class="btn btn--well" data-act="cat-del" data-cat="' + esc(k.id) + '">지우기</button>') +
+      '<button type="button" class="btn btn--well" data-act="cat-del" data-cat="' + esc(k.id) + '">지우기</button>' +
       '</span></li>';
   });
   h += '</ul><form class="addcat" id="addCatForm" autocomplete="off"><label class="label" for="newCatIn">새 칸</label>' +
@@ -806,14 +848,14 @@ function settingsHTML() {
   h += '<button type="button" class="btn btn--lg" data-act="donelist">끝난 카드 <span class="num">' + doneN + '장</span></button>';
   h += '<h2>정리법</h2><ol class="howto">' +
     '<li>떠오르면 카드 한 장에 하나. 적을 땐 판단하지 않아요.</li>' +
-    '<li>받은함 카드를 생활 칸으로 나눠요.</li>' +
-    '<li>칸 안에서 지금 함(2분 안), 맡김, 미룸, 버림 중 하나로 판단해요.</li>' +
-    '<li>매일 아침 점검하며 다시 판단하고 순서를 바꿔요.</li>' +
-    '<li>결정 못 한 카드엔 다음 행동과 마감일을 적어요.</li></ol></div>';
+    '<li>받은함 카드를 내 칸으로 나눠요.</li>' +
+    '<li>칸 안에서 지금 함(2분 안에 끝나는 일), 미룸, 버림 중 하나로 판단해요. 미룬 카드엔 다음 행동과 마감일을 적어요.</li>' +
+    '<li>남에게 맡길 일은 그 사람 이름 칸(예: ○○님께 맡길 일)을 만들어 넣어요.</li>' +
+    '<li>매일 아침 점검하며 다시 판단하고 순서를 바꿔요.</li></ol></div>';
   return h;
 }
 
-const HOW = { now: '지금 함', back: '돌아옴', trash: '버림' };
+const HOW = { now: '지금 함', trash: '버림' }; // 옛 판의 다른 값은 '끝냄'으로 보인다
 function doneHTML() {
   const done = S.cards.filter((c) => c.done).sort((a, b) => b.doneAt - a.doneAt);
   if (!done.length) return emptyHTML('끝난 카드가 없어요', '「지금 함」이나 「버림」으로 보낸 카드가 여기 모여요. 실수로 보냈으면 여기서 되살립니다.', '범주로 가기', 'tab', ' data-tab="cats"');
@@ -865,21 +907,16 @@ function sheetHTML(t) {
   if (!c || c.done) return null;
   switch (t.mode) {
     case 'decide': {
-      const list = cardsIn(c.cat), pos = list.indexOf(c) + 1, isD = c.cat === DELEG;
+      const list = cardsIn(c.cat), pos = list.indexOf(c) + 1;
       return '<h2 class="visually-hidden" id="sheetTitle">카드 판단</h2>' +
         idxCard(c, catName(c.cat), list.length + '장 중 ' + pos + '번째') +
-        '<div class="mt">' + decButtons('d', isD) + '</div>' +
+        '<div class="mt">' + decButtons('d') + '</div>' +
         '<div class="aux"><button type="button" class="btn btn--text" data-act="d-edit">글 고치기</button><button type="button" class="btn btn--text" data-act="d-move">다른 칸으로</button></div>' +
         '<div class="aux"><button type="button" class="btn btn--well" data-act="d-top"' + (pos <= 1 ? ' disabled' : '') + '>맨 위로</button>' +
         '<button type="button" class="btn btn--well" data-act="d-up"' + (pos <= 1 ? ' disabled' : '') + '>한 칸 위</button>' +
         '<button type="button" class="btn btn--well" data-act="d-down"' + (pos >= list.length ? ' disabled' : '') + '>한 칸 아래</button></div>' +
         '<button type="button" class="btn btn--text mt" data-act="sheetClose">닫기</button>';
     }
-    case 'who':
-      return sheetHead(c.cat === DELEG ? '맡긴 사람' : '누구에게 맡길까요?') +
-        '<label class="label" for="whoIn">누구에게, 안 적어도 돼요</label>' +
-        '<input id="whoIn" class="inp field-gap" name="who" autocomplete="off" maxlength="40" enterkeyhint="done" data-autofocus value="' + esc(c.who) + '">' +
-        '<button type="button" class="btn btn--primary btn--lg" data-act="who-ok">' + (c.cat === DELEG ? '저장' : '맡긴 일로 보내기') + '</button>' + cancelBtn();
     case 'defer':
       return sheetHead(t.ctx === 'review' ? '다음 행동과 마감' : '미룸, 칸에 그대로 둡니다') +
         '<label class="label" for="nextIn">다음 행동, 안 적어도 돼요</label>' +
@@ -896,7 +933,7 @@ function sheetHTML(t) {
     case 'move': {
       let h = sheetHead('어느 칸으로 옮길까요?') + '<div class="catgrid">';
       S.cats.forEach((k) => {
-        if (k.id === c.cat || k.id === DELEG) return;
+        if (k.id === c.cat) return;
         h += '<button type="button" class="btn catbtn" data-act="move-to" data-cat="' + esc(k.id) + '">' + esc(k.name) + '</button>';
       });
       return h + '</div>' + cancelBtn('cancel1');
@@ -972,20 +1009,20 @@ function focusWrite() {
 /* ───────── 동작 ───────── */
 async function deleteCat(id, here) {
   const k = catById(id);
-  if (!k || k.special) return;
+  if (!k) return;
   const moving = cardsIn(id);
-  const msg = '「' + k.name + '」 칸을 지웁니다.' + (moving.length ? ' 안에 있는 카드 ' + moving.length + '장은 잡동사니 서랍으로 옮깁니다.' : '');
+  const msg = '「' + k.name + '」 칸을 지웁니다.' + (moving.length ? ' 안에 있는 카드 ' + moving.length + '장은 받은함으로 옮깁니다.' : '');
   if (!(await askConfirm(msg, '칸 지우기'))) return;
   const snapCats = clone(S.cats);
   const touched = S.cards.filter((c) => c.cat === id).map((c) => ({ id: c.id, cat: c.cat, ord: c.ord }));
-  moving.forEach((c) => { c.cat = JUNK; c.ord = nextOrd(JUNK); });
-  S.cards.forEach((c) => { if (c.done && c.cat === id) c.cat = JUNK; });
+  moving.forEach((c) => { c.cat = INBOX; c.ord = nextOrd(INBOX); });
+  S.cards.forEach((c) => { if (c.done && c.cat === id) c.cat = INBOX; });
   S.cats = S.cats.filter((x) => x.id !== id);
   save();
   const s = curScreen();
   if (here && s && s.name === 'cat' && s.catId === id) afterNav(() => { const t = curScreen(); if (t && t.name === 'cat' && t.catId === id) closeLayers(1); });
   render();
-  toast('「' + k.name + '」 칸을 지웠어요.', () => {
+  toast('「' + k.name + '」 칸을 지웠어요.' + (moving.length ? ' 카드 ' + moving.length + '장은 받은함에 있어요.' : ''), () => {
     S.cats = snapCats;
     touched.forEach((x) => { const c = card(x.id); if (c) { c.cat = x.cat; c.ord = x.ord; } });
     save(); render();
@@ -1022,7 +1059,7 @@ const A = {
   add() {
     const ta = $('inText'), t = ta.value.trim();
     if (!t) { ta.focus(); return; }
-    S.cards.push({ id: uid(), text: t, cat: INBOX, ord: nextOrd(INBOX), next: '', due: '', who: '', fromCat: '', created: Date.now(), done: false, doneAt: null, doneHow: null });
+    S.cards.push({ id: uid(), text: t, cat: INBOX, ord: nextOrd(INBOX), next: '', due: '', created: Date.now(), done: false, doneAt: null, doneHow: null });
     save();
     ta.value = '';
     ta.focus();
@@ -1061,9 +1098,8 @@ const A = {
   opencard(d) { lockTaps(); openSheet('decide', { cardId: d.id, ctx: 'cat' }); },
 
   /* 판단 시트 */
-  'd-now'() { const c = card(sheetTop().cardId); if (!c) return; finish(c, c.cat === DELEG ? 'back' : 'now'); closeSheet(); },
+  'd-now'() { const c = card(sheetTop().cardId); if (!c) return; finish(c, 'now'); closeSheet(); },
   'd-trash'() { const c = card(sheetTop().cardId); if (!c) return; finish(c, 'trash'); closeSheet(); },
-  'd-deleg'() { const t = sheetTop(); openSheet('who', { cardId: t.cardId, ctx: t.ctx }); },
   'd-defer'() { const t = sheetTop(); openSheet('defer', { cardId: t.cardId, ctx: t.ctx }); },
   'd-edit'() { const t = sheetTop(); openSheet('edit', { cardId: t.cardId, ctx: t.ctx }); },
   'd-move'() { const t = sheetTop(); openSheet('move', { cardId: t.cardId, ctx: t.ctx }); },
@@ -1071,19 +1107,6 @@ const A = {
   'd-up'() { reorder('up'); },
   'd-down'() { reorder('down'); },
 
-  'who-ok'() {
-    const t = sheetTop(), c = card(t.cardId);
-    if (!c) return;
-    const snap = clone(c), was = c.cat;
-    if (c.cat !== DELEG) { c.fromCat = c.cat; c.cat = DELEG; c.ord = nextOrd(DELEG); }
-    c.who = $('whoIn').value.trim();
-    save();
-    if (t.ctx === 'review' && ui.review) ui.review.i++;
-    closeSheet();
-    if (was !== DELEG) {
-      toast('맡긴 일로 보냈어요.', () => { restoreSnap(snap); if (t.ctx === 'review') reviewBackTo(snap.id); render(); });
-    }
-  },
   'defer-ok'() {
     const t = sheetTop(), c = card(t.cardId);
     if (!c) return;
@@ -1103,7 +1126,6 @@ const A = {
     const t = sheetTop(), c = card(t.cardId);
     if (!c || !catById(d.cat)) return;
     const snap = clone(c);
-    if (c.cat === DELEG) c.who = '';
     c.cat = d.cat; c.ord = nextOrd(d.cat);
     save();
     if (t.ctx === 'review' && ui.review) ui.review.i++;
@@ -1113,10 +1135,9 @@ const A = {
   'confirm-ok'() { const t = sheetTop(); t.ok = true; closeSheet(); t.resolve(true); },
 
   /* 아침 점검 */
-  'r-now'() { const c = reviewCard(); if (!c) return; const id = c.id; finish(c, c.cat === DELEG ? 'back' : 'now', () => reviewBackTo(id)); ui.review.i++; render(); },
+  'r-now'() { const c = reviewCard(); if (!c) return; const id = c.id; finish(c, 'now', () => reviewBackTo(id)); ui.review.i++; render(); },
   'r-trash'() { const c = reviewCard(); if (!c) return; const id = c.id; finish(c, 'trash', () => reviewBackTo(id)); ui.review.i++; render(); },
   'r-defer'() { if (!reviewCard()) return; ui.review.i++; render(); },
-  'r-deleg'() { const c = reviewCard(); if (c) openSheet('who', { cardId: c.id, ctx: 'review' }); },
   'r-edit'() { const c = reviewCard(); if (c) openSheet('edit', { cardId: c.id, ctx: 'review' }); },
   'r-note'() { const c = reviewCard(); if (c) openSheet('defer', { cardId: c.id, ctx: 'review' }); },
   'r-move'() { const c = reviewCard(); if (c) openSheet('move', { cardId: c.id, ctx: 'review' }); },
@@ -1158,7 +1179,7 @@ const A = {
   restore(d) {
     const c = card(d.id);
     if (!c || !c.done) return;
-    if (c.cat !== INBOX && !catById(c.cat)) c.cat = JUNK;
+    if (c.cat !== INBOX && !catById(c.cat)) c.cat = INBOX;
     c.done = false; c.doneAt = null; c.doneHow = null; c.ord = nextOrd(c.cat);
     save(); render();
     toast('「' + catName(c.cat) + '」' + (c.cat === INBOX ? '으로' : ' 칸으로') + ' 되살렸어요.', null, 3000);
@@ -1175,9 +1196,7 @@ const A = {
 };
 
 function addCat(name) {
-  let last = -1;
-  S.cats.forEach((k, i) => { if (!k.special) last = i; });
-  S.cats.splice(last + 1, 0, { id: uid(), name });
+  S.cats.push({ id: uid(), name });
 }
 
 function reorder(how) {
@@ -1245,7 +1264,7 @@ $('addBtn').addEventListener('mousedown', (e) => e.preventDefault());
 $('sheet').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || e.isComposing || e.target.tagName !== 'INPUT') return;
   const t = sheetTop(); if (!t) return;
-  const act = { who: 'who-ok', defer: 'defer-ok', name: 'name-ok' }[t.mode];
+  const act = { defer: 'defer-ok', name: 'name-ok' }[t.mode];
   if (act) { e.preventDefault(); A[act](); }
 });
 
@@ -1255,7 +1274,7 @@ document.addEventListener('visibilitychange', () => {
 
 /* ───────── 시작 ───────── */
 history.replaceState({ d: 0 }, '');
-if (firstRun) save();
+if (firstRun || migrated) save(); // 옮긴 결과는 바로 저장(원본은 load()에서 백업함)
 if (loadProblem) showErr(loadProblem);
 render();
 focusWrite();
