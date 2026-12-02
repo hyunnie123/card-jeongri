@@ -1,5 +1,5 @@
 // 카드 정리 — 오프라인 캐시. 파일을 고치면 CACHE 이름의 숫자를 올린다.
-const CACHE = 'cardjeongri-v4';
+const CACHE = 'cardjeongri-v5';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
