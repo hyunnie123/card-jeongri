@@ -187,6 +187,12 @@ textarea.inp { min-height: 9rem; resize: vertical; line-height: 1.5; font-size: 
 .dec--wide { grid-column: 1 / -1; }
 .aux { display: flex; flex-wrap: wrap; gap: var(--space-2xs); margin-top: var(--space-sm); }
 .aux .btn { flex: 1 1 0; min-width: 6.5em; padding-inline: var(--space-xs); }
+/* 나누기: 받은함 카드 넘겨보기 */
+.pager { display: flex; align-items: center; gap: var(--space-2xs); margin-top: var(--space-sm); }
+.pager .btn { flex: 1 1 0; padding-inline: var(--space-xs); }
+.pager .btn:hover { color: var(--color-mark); }
+.pager__n { flex: 0 0 auto; min-width: 4.5em; text-align: center; font-weight: 700; color: var(--color-ink); }
+#v-sort .idx { touch-action: pan-y; }
 
 /* ── category buttons ── */
 .catgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: var(--space-sm); }
@@ -590,7 +596,20 @@ window.addEventListener('popstate', (e) => {
 });
 
 /* ───────── 화면 상태 ───────── */
-const ui = { tab: 'write', screens: [], review: null, guard: false };
+const ui = { tab: 'write', screens: [], review: null, guard: false, sortI: 0 };
+// 나누기에서 지금 보고 있는 받은함 카드(끝을 넘으면 처음으로 돈다)
+function sortCur() {
+  const list = cardsIn(INBOX);
+  if (!list.length) { ui.sortI = 0; return null; }
+  ui.sortI = ((ui.sortI % list.length) + list.length) % list.length;
+  return list[ui.sortI];
+}
+function sortStep(d) {
+  const n = cardsIn(INBOX).length;
+  if (n < 2) return;
+  ui.sortI = (((ui.sortI + d) % n) + n) % n;
+  render();
+}
 
 // 펼친 화면 기준 폭. CSS의 @media (min-width: 700px)와 같은 값.
 const WIDE_MQ = window.matchMedia('(min-width: 700px)');
@@ -686,9 +705,12 @@ function sortHTML() {
   const list = cardsIn(INBOX);
   if (!list.length) return emptyHTML('다 나눴어요', '받은함이 비었어요. 떠오르는 게 있으면 적기에서 한 장씩 넣으세요.', '적기로 가기', 'tab', ' data-tab="write"');
   const noCats = !S.cats.length;
-  const c = list[0];
+  const c = sortCur();
   let h = '<div class="sortwrap"><div class="sortL">';
   h += idxCard(c, '받은함', list.length + '장 남음');
+  if (list.length > 1) h += '<div class="pager"><button type="button" class="btn" data-act="sort-prev">이전 카드</button>' +
+    '<span class="pager__n num" aria-live="polite">' + (ui.sortI + 1) + ' / ' + list.length + '</span>' +
+    '<button type="button" class="btn" data-act="sort-next">다음 카드</button></div>';
   h += '<div class="aux"><button type="button" class="btn btn--text" data-act="sort-edit">글 고치기</button><button type="button" class="btn btn--text" data-act="sort-trash">버림</button></div>';
   if (noCats) return h + '</div><div class="sortR">' + emptyHTML('칸이 없어요', '카드를 보낼 칸을 먼저 만들어 주세요.', '칸 만들기', 'editcats') + '</div></div>';
   h += '</div><div class="sortR"><div class="secrow"><h2>어느 칸에 둘까요?</h2></div><div class="catgrid">';
@@ -1072,15 +1094,17 @@ const A = {
 
   /* 나누기 */
   'sort-to'(d) {
-    const c = cardsIn(INBOX)[0];
+    const c = sortCur();
     if (!c || !catById(d.cat)) return;
     const snap = clone(c);
     c.cat = d.cat; c.ord = nextOrd(d.cat);
     save(); render();
     toast('「' + catName(d.cat) + '」 칸에 넣었어요.', () => { restoreSnap(snap); render(); });
   },
-  'sort-edit'() { const c = cardsIn(INBOX)[0]; if (c) openSheet('edit', { cardId: c.id }); },
-  'sort-trash'() { const c = cardsIn(INBOX)[0]; if (c) { finish(c, 'trash'); render(); } },
+  'sort-edit'() { const c = sortCur(); if (c) openSheet('edit', { cardId: c.id }); },
+  'sort-trash'() { const c = sortCur(); if (c) { finish(c, 'trash'); render(); } },
+  'sort-prev'() { sortStep(-1); },
+  'sort-next'() { sortStep(1); },
 
   /* 범주 */
   review() {
@@ -1257,6 +1281,23 @@ document.addEventListener('click', (e) => {
   e.preventDefault();
   if (/^[rd]-/.test(b.dataset.act) && Date.now() < lockUntil) return;
   Promise.resolve(fn(b.dataset, b)).catch(() => { /* 무시 */ });
+});
+// 나누기 카드를 옆으로 밀면 넘김(왼쪽으로 밀면 다음, 오른쪽으로 밀면 이전)
+let swipe = null;
+document.addEventListener('touchstart', (e) => {
+  swipe = (e.touches.length === 1 && e.target.closest('#v-sort .idx')) ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+}, { passive: true });
+document.addEventListener('touchend', (e) => {
+  if (!swipe) return;
+  const t = e.changedTouches[0], dx = t.clientX - swipe.x, dy = t.clientY - swipe.y;
+  swipe = null;
+  if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+  sortStep(dx < 0 ? 1 : -1);
+}, { passive: true });
+document.addEventListener('keydown', (e) => {
+  if (ui.tab !== 'sort' || curScreen() || sheetTop() || /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+  if (e.key === 'ArrowRight') sortStep(1);
+  else if (e.key === 'ArrowLeft') sortStep(-1);
 });
 // 넣기 버튼을 눌러도 키보드가 내려가지 않게
 $('addBtn').addEventListener('mousedown', (e) => e.preventDefault());
